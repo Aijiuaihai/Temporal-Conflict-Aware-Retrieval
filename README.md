@@ -130,6 +130,115 @@ bash run_k_sweep.sh
 
 For more details about the categories, please refer to [this GitHub issue](https://github.com/snap-research/locomo/issues/6). 
 
+## Temporal-Conflict-Aware Retrieval
+
+This reproduction also includes a minimal temporal-conflict-aware retrieval mode for the robust evaluator. The baseline path remains unchanged and is selected by default with `--memory_mode baseline`. The new mode is enabled with `--memory_mode temporal_conflict`.
+
+The method keeps A-MEM memory writing and evolution intact, then reranks a larger retrieval candidate pool before answer generation:
+
+```text
+Conversation -> A-MEM Memory Note -> Embedding -> A-MEM Linking/Evolution
+-> Candidate Retrieval -> Temporal/Conflict Rerank -> Answer Generation -> Evaluation
+```
+
+Rerank score:
+
+```text
+score = alpha * semantic_similarity
+      + beta  * temporal_relevance
+      + gamma * link_score
+      - delta * conflict_penalty
+```
+
+Main arguments:
+
+- `--memory_mode baseline|temporal_conflict`: keep the original retrieval or enable temporal-conflict reranking.
+- `--tc_alpha`, `--tc_beta`, `--tc_gamma`, `--tc_delta`: rerank weights.
+- `--tc_candidate_multiplier`, `--tc_min_candidate_pool`: candidate pool size before reranking.
+- `--tc_disable_temporal`, `--tc_disable_conflict`, `--tc_disable_link`: ablation switches.
+- `--tc_latest_only`: ablation that strongly penalizes older candidates with later conflict candidates.
+- `--enable_evidence_self_check`: optional extra answer-time evidence consistency check.
+- `--enable_temporal_answer_normalization`: normalize relative category-2 answers such as `yesterday`, `last year`, `next month`, and `last Friday` using retrieved evidence timestamps.
+
+Reproduce the current small-sample setting:
+
+```bash
+python test_advanced_robust.py \
+  --backend ollama \
+  --model qwen3.5:4b \
+  --dataset data/locomo10.json \
+  --ratio 0.1 \
+  --retrieve_k 10 \
+  --embedding_backend ollama \
+  --embedding_model locusai/all-minilm-l6-v2:latest \
+  --memory_mode baseline \
+  --output outputs/baseline_result.json
+```
+
+Run temporal-conflict-aware retrieval:
+
+```bash
+python test_advanced_robust.py \
+  --backend ollama \
+  --model qwen3.5:4b \
+  --dataset data/locomo10.json \
+  --ratio 0.1 \
+  --retrieve_k 10 \
+  --embedding_backend ollama \
+  --embedding_model locusai/all-minilm-l6-v2:latest \
+  --memory_mode temporal_conflict \
+  --output outputs/temporal_conflict_result.json
+```
+
+Run the optimized temporal-conflict version with answer-time temporal grounding:
+
+```bash
+python test_advanced_robust.py \
+  --backend ollama \
+  --model qwen3.5:4b \
+  --dataset data/locomo10.json \
+  --ratio 0.1 \
+  --retrieve_k 10 \
+  --embedding_backend ollama \
+  --embedding_model locusai/all-minilm-l6-v2:latest \
+  --memory_mode temporal_conflict \
+  --enable_temporal_answer_normalization \
+  --output outputs/temporal_conflict_norm_result.json
+```
+
+Run both baseline and temporal-conflict experiments:
+
+```bash
+bash run_temporal_conflict_experiment.sh
+```
+
+Run ablations:
+
+```bash
+bash run_ablation_temporal.sh
+```
+
+Summarize results:
+
+```bash
+python scripts/analyze_memory_errors.py outputs/*.json --summary --limit 5
+```
+
+Analyze low-scoring samples:
+
+```bash
+python scripts/analyze_memory_errors.py outputs/temporal_conflict_result.json --limit 20 --csv outputs/temporal_errors.csv
+```
+
+New result files:
+
+- `outputs/baseline_result.json`
+- `outputs/temporal_conflict_result.json`
+- `outputs/temporal_conflict_norm_result.json`
+- `outputs/ablation_result.json`
+
+Each result keeps the original EM/F1/ROUGE/BLEU/METEOR metrics and adds diagnostic fields such as approximate supporting-memory Recall@k, temporal consistency, conflict hit rate, outdated memory usage rate, evidence coverage, and answer-evidence consistency.
+
 ## Citation 📚
 
 If you use this code in your research, please cite our work:

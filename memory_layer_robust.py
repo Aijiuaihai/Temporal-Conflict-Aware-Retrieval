@@ -15,11 +15,15 @@ import json
 import re
 import uuid
 import os
+import pickle
 import time
 import logging
 import functools
 from datetime import datetime
 from abc import ABC, abstractmethod
+
+import numpy as np
+from sklearn.metrics.pairwise import cosine_similarity
 
 from memory_layer import SimpleEmbeddingRetriever, simple_tokenize
 from llm_text_parsers import (
@@ -33,6 +37,12 @@ from llm_text_parsers import (
     parse_strengthen_details,
     parse_update_neighbors,
     validate_analysis_result,
+)
+from temporal_conflict import (
+    TemporalConflictConfig,
+    enrich_memory,
+    ensure_temporal_metadata,
+    rerank_memories,
 )
 
 logger = logging.getLogger("amem_robust")
@@ -124,24 +134,47 @@ class RobustOpenAIController(RobustBaseLLMController):
 class RobustOllamaController(RobustBaseLLMController):
     """Direct Ollama library controller (no LiteLLM proxy)."""
 
-    def __init__(self, model: str = "llama2"):
+    def __init__(self, model: str = "llama2",
+                 host: str = "http://localhost",
+                 port: int = 11434):
+        import requests as _requests
+        self._requests = _requests
         self.model = model
+        self.base_url = os.getenv("OLLAMA_HOST", f"{host}:{port}")
 
     @retry_llm_call(max_retries=2)
     def get_completion(self, prompt: str, temperature: float = 0.7) -> str:
-        try:
-            from ollama import chat
-        except ImportError:
-            raise ImportError("ollama package not found. Install it with: pip install ollama")
-        response = chat(
-            model=self.model,
-            messages=[
+        payload = {
+            "model": self.model,
+            "messages": [
                 {"role": "system", "content": self.SYSTEM_MESSAGE},
                 {"role": "user", "content": prompt}
             ],
-            options={"temperature": temperature},
+            "options": {
+                "temperature": temperature,
+                "num_predict": 1000,
+            },
+            "stream": False,
+            "think": False,
+        }
+        response = self._requests.post(
+            f"{self.base_url}/api/chat",
+            headers={"Content-Type": "application/json"},
+            json=payload,
+            timeout=300,
         )
-        return response["message"]["content"]
+        if response.status_code == 200:
+            message = response.json()["message"]
+            content = message.get("content") or ""
+            if content.strip():
+                return content
+            thinking = message.get("thinking") or ""
+            if thinking.strip():
+                match = re.search(r"(?:Answer|Short answer)\s*:\s*(.+)", thinking, re.IGNORECASE | re.DOTALL)
+                if match:
+                    return match.group(1).strip().splitlines()[0].strip()
+            return content
+        raise RuntimeError(f"Ollama server returned status {response.status_code}: {response.text}")
 
 
 class RobustSGLangController(RobustBaseLLMController):
@@ -250,11 +283,13 @@ class RobustLLMController:
                  api_base: Optional[str] = None,
                  sglang_host: str = "http://localhost",
                  sglang_port: int = 30000,
+                 ollama_host: str = "http://localhost",
+                 ollama_port: int = 11434,
                  check_connection: bool = False):
         if backend == "openai":
             self.llm = RobustOpenAIController(model, api_key)
         elif backend == "ollama":
-            self.llm = RobustOllamaController(model)
+            self.llm = RobustOllamaController(model, ollama_host, ollama_port)
         elif backend == "sglang":
             self.llm = RobustSGLangController(model, sglang_host, sglang_port)
         elif backend == "vllm":
@@ -264,6 +299,170 @@ class RobustLLMController:
 
         if check_connection:
             self.llm.check_connectivity()
+
+
+# ---------------------------------------------------------------------------
+# Embedding retrievers
+# ---------------------------------------------------------------------------
+
+class _RetrieverModelConfig:
+    def __init__(self, model_name: str):
+        self.model_name = model_name
+
+    def get_config_dict(self) -> Dict[str, str]:
+        return {"model_name": self.model_name}
+
+
+class OllamaEmbeddingRetriever:
+    """Embedding retriever backed by Ollama's /api/embed endpoint."""
+
+    def __init__(self, model_name: str = "qwen3-embedding:8b",
+                 host: str = "http://localhost", port: int = 11434):
+        self.model_name = model_name
+        self.base_url = os.getenv("OLLAMA_HOST", f"{host}:{port}")
+        self.model = _RetrieverModelConfig(model_name)
+        self.corpus = []
+        self.embeddings = None
+        self.document_ids = {}
+
+    def _embed(self, documents: List[str]) -> np.ndarray:
+        import requests
+
+        if not documents:
+            return np.empty((0, 0), dtype=np.float32)
+
+        def request_embeddings(texts: List[str]):
+            return requests.post(
+                f"{self.base_url}/api/embed",
+                json={"model": self.model_name, "input": texts},
+                timeout=300,
+            )
+
+        response = requests.post(
+            f"{self.base_url}/api/embed",
+            json={"model": self.model_name, "input": documents},
+            timeout=300,
+        )
+        if response.status_code != 200 and len(documents) > 1:
+            return np.vstack([self._embed([doc]) for doc in documents])
+        if response.status_code != 200:
+            cleaned = self._clean_embedding_text(documents[0])
+            if cleaned != documents[0]:
+                response = request_embeddings([cleaned])
+        if response.status_code != 200:
+            fallback_tokens = re.findall(r"[A-Za-z0-9]+", str(documents[0]).lower())
+            fallback = " ".join(fallback_tokens[:128]) or "empty"
+            response = request_embeddings([fallback])
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Ollama embedding server returned {response.status_code}: {response.text}"
+            )
+        embeddings = response.json().get("embeddings")
+        if not embeddings:
+            raise RuntimeError("Ollama embedding server returned no embeddings")
+        return np.nan_to_num(
+            np.asarray(embeddings, dtype=np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+
+    @staticmethod
+    def _clean_embedding_text(text: str) -> str:
+        text = str(text)
+        text = text.replace("’", "'").replace("`", "'")
+        text = re.sub(r"\b([A-Za-z]+)'s\b", r"\1 is", text)
+        text = re.sub(r"\b([A-Za-z]+)'re\b", r"\1 are", text)
+        text = re.sub(r"\b([A-Za-z]+)'ve\b", r"\1 have", text)
+        text = re.sub(r"\b([A-Za-z]+)'ll\b", r"\1 will", text)
+        text = re.sub(r"\b([A-Za-z]+)'d\b", r"\1 would", text)
+        text = re.sub(r"\b([A-Za-z]+)n't\b", r"\1 not", text)
+        text = text.replace("'", "")
+        text = re.sub(r"\s+", " ", text).strip()
+        return text[:2000]
+
+    def add_documents(self, documents: List[str]):
+        if not documents:
+            return
+
+        new_embeddings = self._embed(documents)
+        if not self.corpus:
+            self.corpus = list(documents)
+            self.embeddings = new_embeddings
+            self.document_ids = {doc: idx for idx, doc in enumerate(documents)}
+            return
+
+        start_idx = len(self.corpus)
+        self.corpus.extend(documents)
+        self.embeddings = (
+            new_embeddings if self.embeddings is None
+            else np.vstack([self.embeddings, new_embeddings])
+        )
+        for idx, doc in enumerate(documents):
+            self.document_ids[doc] = start_idx + idx
+
+    def search(self, query: str, k: int = 5) -> List[int]:
+        return [idx for idx, _ in self.search_with_scores(query, k)]
+
+    def search_with_scores(self, query: str, k: int = 5) -> List[tuple]:
+        if not self.corpus or self.embeddings is None:
+            return []
+
+        query_embedding = self._embed([query])[0]
+        similarities = cosine_similarity([query_embedding], self.embeddings)[0]
+        top_k_indices = np.argsort(similarities)[-min(k, len(self.corpus)):][::-1]
+        return [(int(idx), float(similarities[idx])) for idx in top_k_indices.tolist()]
+
+    def save(self, retriever_cache_file: str, retriever_cache_embeddings_file: str):
+        if self.embeddings is not None:
+            np.save(retriever_cache_embeddings_file, self.embeddings)
+
+        state = {
+            "corpus": self.corpus,
+            "document_ids": self.document_ids,
+            "model_name": self.model_name,
+            "base_url": self.base_url,
+            "embedding_backend": "ollama",
+        }
+        with open(retriever_cache_file, "wb") as f:
+            pickle.dump(state, f)
+
+    def load(self, retriever_cache_file: str, retriever_cache_embeddings_file: str):
+        if os.path.exists(retriever_cache_embeddings_file):
+            self.embeddings = np.load(retriever_cache_embeddings_file)
+
+        if os.path.exists(retriever_cache_file):
+            with open(retriever_cache_file, "rb") as f:
+                state = pickle.load(f)
+            self.corpus = state["corpus"]
+            self.document_ids = state["document_ids"]
+            self.model_name = state.get("model_name", self.model_name)
+            self.base_url = os.getenv("OLLAMA_HOST", state.get("base_url", self.base_url))
+            self.model = _RetrieverModelConfig(self.model_name)
+        return self
+
+    @classmethod
+    def load_from_local_memory(cls, memories: Dict, model_name: str,
+                               host: str = "http://localhost",
+                               port: int = 11434) -> "OllamaEmbeddingRetriever":
+        all_docs = []
+        for m in memories.values():
+            metadata_text = f"{m.context} {' '.join(m.keywords)} {' '.join(m.tags)}"
+            all_docs.append(f"{m.content} , {metadata_text}")
+
+        retriever = cls(model_name, host, port)
+        retriever.add_documents(all_docs)
+        return retriever
+
+
+def create_retriever(embedding_backend: str, model_name: str,
+                     ollama_host: str = "http://localhost",
+                     ollama_port: int = 11434):
+    if embedding_backend == "ollama":
+        return OllamaEmbeddingRetriever(model_name, ollama_host, ollama_port)
+    if embedding_backend in ("sentence-transformers", "sentence_transformers"):
+        return SimpleEmbeddingRetriever(model_name)
+    raise ValueError("embedding_backend must be 'ollama' or 'sentence-transformers'")
 
 
 # ---------------------------------------------------------------------------
@@ -286,6 +485,12 @@ class RobustMemoryNote:
                  evolution_history: Optional[List] = None,
                  category: Optional[str] = None,
                  tags: Optional[List[str]] = None,
+                 source_id: Optional[str] = None,
+                 session_id: Optional[int] = None,
+                 turn_index: Optional[int] = None,
+                 temporal_metadata: Optional[Dict[str, Any]] = None,
+                 invalidated_by: Optional[List[int]] = None,
+                 conflict_group: Optional[str] = None,
                  llm_controller: Optional[RobustLLMController] = None):
 
         self.content = content
@@ -313,6 +518,12 @@ class RobustMemoryNote:
         self.evolution_history = evolution_history or []
         self.category = category or "Uncategorized"
         self.tags = tags or []
+        self.source_id = source_id
+        self.session_id = session_id
+        self.turn_index = turn_index
+        self.temporal_metadata = temporal_metadata or {}
+        self.invalidated_by = invalidated_by or []
+        self.conflict_group = conflict_group
 
     @staticmethod
     def analyze_content(content: str, llm_controller: RobustLLMController) -> Dict:
@@ -361,16 +572,30 @@ class RobustAgenticMemorySystem:
                  api_base: Optional[str] = None,
                  sglang_host: str = "http://localhost",
                  sglang_port: int = 30000,
-                 check_connection: bool = False):
+                 embedding_backend: str = "sentence-transformers",
+                 ollama_host: str = "http://localhost",
+                 ollama_port: int = 11434,
+                 check_connection: bool = False,
+                 memory_mode: str = "baseline",
+                 temporal_conflict_config: Optional[TemporalConflictConfig] = None):
 
         self.memories: Dict[str, RobustMemoryNote] = {}
-        self.retriever = SimpleEmbeddingRetriever(model_name)
+        self.embedding_backend = embedding_backend
+        self.embedding_model = model_name
+        self.ollama_host = ollama_host
+        self.ollama_port = ollama_port
+        self.retriever = create_retriever(
+            embedding_backend, model_name, ollama_host, ollama_port
+        )
         self.llm_controller = RobustLLMController(
             llm_backend, llm_model, api_key, api_base,
-            sglang_host, sglang_port, check_connection,
+            sglang_host, sglang_port, ollama_host, ollama_port, check_connection,
         )
         self.evo_cnt = 0
         self.evo_threshold = evo_threshold
+        self.memory_mode = memory_mode
+        self.temporal_conflict_config = temporal_conflict_config or TemporalConflictConfig()
+        self.last_retrieval_trace: List[Dict[str, Any]] = []
 
     # ---- public API (mirrors AgenticMemorySystem) ----
 
@@ -383,6 +608,7 @@ class RobustAgenticMemorySystem:
             **kwargs,
         )
         evo_label, note = self.process_memory(note)
+        enrich_memory(note, sequence_id=len(self.memories))
         self.memories[note.id] = note
         self.retriever.add_documents([
             "content:" + note.content +
@@ -401,58 +627,191 @@ class RobustAgenticMemorySystem:
         try:
             model_name = self.retriever.model.get_config_dict()['model_name']
         except (AttributeError, KeyError):
-            model_name = 'all-MiniLM-L6-v2'
+            model_name = self.embedding_model
 
-        self.retriever = SimpleEmbeddingRetriever(model_name)
+        self.retriever = create_retriever(
+            self.embedding_backend, model_name, self.ollama_host, self.ollama_port
+        )
         for memory in self.memories.values():
             metadata_text = f"{memory.context} {' '.join(memory.keywords)} {' '.join(memory.tags)}"
             self.retriever.add_documents([memory.content + " , " + metadata_text])
 
-    def find_related_memories(self, query: str, k: int = 5) -> tuple:
+    def load_retriever_from_memories(self, memories: Dict):
+        """Rebuild the retriever from cached memories using the configured backend."""
+        if self.embedding_backend == "ollama":
+            self.retriever = OllamaEmbeddingRetriever.load_from_local_memory(
+                memories, self.embedding_model, self.ollama_host, self.ollama_port
+            )
+        else:
+            self.retriever = SimpleEmbeddingRetriever.load_from_local_memory(
+                memories, self.embedding_model
+            )
+        return self.retriever
+
+    def enrich_existing_memories(self, memory_sources: Optional[List[Dict[str, Any]]] = None):
+        """Backfill temporal/provenance metadata for cached memories."""
+        for idx, memory in enumerate(self.memories.values()):
+            source = memory_sources[idx] if memory_sources and idx < len(memory_sources) else {}
+            enrich_memory(
+                memory,
+                sequence_id=idx,
+                source_id=source.get("source_id"),
+                session_id=source.get("session_id"),
+                turn_index=source.get("turn_index"),
+            )
+
+    def _search_with_scores(self, query: str, k: int) -> List[tuple]:
+        """Return (memory_index, similarity) pairs for supported retrievers."""
+        if hasattr(self.retriever, "search_with_scores"):
+            return self.retriever.search_with_scores(query, k)
+
+        if not getattr(self.retriever, "corpus", None):
+            return []
+
+        try:
+            embeddings = getattr(self.retriever, "embeddings", None)
+            if embeddings is None:
+                raise ValueError("retriever has no embeddings")
+            query_embedding = self.retriever.model.encode([query])[0]
+            similarities = cosine_similarity([query_embedding], embeddings)[0]
+            top_k_indices = np.argsort(similarities)[-min(k, len(self.retriever.corpus)):][::-1]
+            return [(int(idx), float(similarities[idx])) for idx in top_k_indices.tolist()]
+        except Exception as e:
+            logger.debug("Falling back to rank-only search scores: %s", e)
+            indices = self.retriever.search(query, k)
+            denom = max(1, len(indices) - 1)
+            return [
+                (int(idx), float(1.0 - (rank / denom if denom else 0.0)))
+                for rank, idx in enumerate(indices)
+            ]
+
+    def _rank_memory_indices(self, query: str, k: int = 5,
+                             original_query: Optional[str] = None,
+                             category: Optional[int] = None,
+                             use_temporal: bool = True) -> List[int]:
+        if not self.memories:
+            self.last_retrieval_trace = []
+            return []
+
+        all_memories = list(self.memories.values())
+        for idx, memory in enumerate(all_memories):
+            ensure_temporal_metadata(memory, idx)
+
+        if self.memory_mode != "temporal_conflict" or not use_temporal:
+            scored = self._search_with_scores(query, k)
+            self.last_retrieval_trace = [
+                {
+                    "memory_index": idx,
+                    "semantic_rank": rank,
+                    "semantic_similarity": score,
+                    "semantic_score": score,
+                    "temporal_relevance": 0.0,
+                    "link_score": 0.0,
+                    "conflict_penalty": 0.0,
+                    "conflict_with_later_indices": [],
+                    "conflict_terms": [],
+                    "final_score": score,
+                    "source_id": getattr(all_memories[idx], "source_id", None),
+                    "timestamp": getattr(all_memories[idx], "timestamp", None),
+                }
+                for rank, (idx, score) in enumerate(scored, start=1)
+                if 0 <= idx < len(all_memories)
+            ]
+            return [idx for idx, _ in scored]
+
+        pool_k = max(
+            k,
+            self.temporal_conflict_config.min_candidate_pool,
+            k * max(1, self.temporal_conflict_config.candidate_multiplier),
+        )
+        scored = self._search_with_scores(query, min(pool_k, len(all_memories)))
+        reranked = rerank_memories(
+            query=query,
+            scored_indices=scored,
+            all_memories=all_memories,
+            k=k,
+            config=self.temporal_conflict_config,
+            original_query=original_query,
+            category=category,
+        )
+        self.last_retrieval_trace = reranked
+        return [item["memory_index"] for item in reranked]
+
+    def _memory_to_text(self, memory: RobustMemoryNote, index: int,
+                        trace: Optional[Dict[str, Any]] = None,
+                        include_scores: bool = False) -> str:
+        score_text = ""
+        if include_scores and trace:
+            score_text = (
+                "\t retrieval score: " + f"{trace.get('final_score', 0.0):.4f}" +
+                "\t temporal relevance: " + f"{trace.get('temporal_relevance', 0.0):.4f}" +
+                "\t conflict penalty: " + f"{trace.get('conflict_penalty', 0.0):.4f}"
+            )
+        source_text = ""
+        source_id = getattr(memory, "source_id", None)
+        if source_id:
+            source_text = "\t source id: " + str(source_id)
+        return (
+            "memory index:" + str(index) +
+            source_text +
+            "\t talk start time:" + str(memory.timestamp) +
+            "\t memory content: " + str(memory.content) +
+            "\t memory context: " + str(memory.context) +
+            "\t memory keywords: " + str(memory.keywords) +
+            "\t memory tags: " + str(memory.tags) +
+            score_text + "\n"
+        )
+
+    def find_related_memories(self, query: str, k: int = 5,
+                              original_query: Optional[str] = None,
+                              category: Optional[int] = None,
+                              use_temporal: bool = True) -> tuple:
         """Find related memories using embedding retrieval."""
         if not self.memories:
             return "", []
 
-        indices = self.retriever.search(query, k)
+        indices = self._rank_memory_indices(query, k, original_query, category, use_temporal)
         all_memories = list(self.memories.values())
         memory_str = ""
+        trace_by_index = {
+            item["memory_index"]: item for item in self.last_retrieval_trace
+        }
         for i in indices:
-            memory_str += (
-                "memory index:" + str(i) +
-                "\t talk start time:" + all_memories[i].timestamp +
-                "\t memory content: " + all_memories[i].content +
-                "\t memory context: " + all_memories[i].context +
-                "\t memory keywords: " + str(all_memories[i].keywords) +
-                "\t memory tags: " + str(all_memories[i].tags) + "\n"
+            memory_str += self._memory_to_text(
+                all_memories[i], i, trace_by_index.get(i),
+                include_scores=self.memory_mode == "temporal_conflict" and use_temporal,
             )
         return memory_str, indices
 
-    def find_related_memories_raw(self, query: str, k: int = 5) -> str:
+    def find_related_memories_raw(self, query: str, k: int = 5,
+                                  original_query: Optional[str] = None,
+                                  category: Optional[int] = None,
+                                  use_temporal: bool = True) -> str:
         """Find related memories with neighborhood expansion."""
         if not self.memories:
             return ""
 
-        indices = self.retriever.search(query, k)
+        indices = self._rank_memory_indices(query, k, original_query, category, use_temporal)
         all_memories = list(self.memories.values())
         memory_str = ""
+        trace_by_index = {
+            item["memory_index"]: item for item in self.last_retrieval_trace
+        }
         for i in indices:
             j = 0
-            memory_str += (
-                "talk start time:" + all_memories[i].timestamp +
-                "memory content: " + all_memories[i].content +
-                "memory context: " + all_memories[i].context +
-                "memory keywords: " + str(all_memories[i].keywords) +
-                "memory tags: " + str(all_memories[i].tags) + "\n"
+            memory_str += self._memory_to_text(
+                all_memories[i], i, trace_by_index.get(i),
+                include_scores=self.memory_mode == "temporal_conflict" and use_temporal,
             )
             neighborhood = all_memories[i].links
             for neighbor in neighborhood:
-                memory_str += (
-                    "talk start time:" + all_memories[neighbor].timestamp +
-                    "memory content: " + all_memories[neighbor].content +
-                    "memory context: " + all_memories[neighbor].context +
-                    "memory keywords: " + str(all_memories[neighbor].keywords) +
-                    "memory tags: " + str(all_memories[neighbor].tags) + "\n"
-                )
+                try:
+                    neighbor_idx = int(neighbor)
+                except (TypeError, ValueError):
+                    continue
+                if neighbor_idx < 0 or neighbor_idx >= len(all_memories):
+                    continue
+                memory_str += self._memory_to_text(all_memories[neighbor_idx], neighbor_idx)
                 if j >= k:
                     break
                 j += 1
@@ -468,7 +827,7 @@ class RobustAgenticMemorySystem:
           2. Strengthen details (skip if no strengthen)
           3. Update neighbors (skip if no update)
         """
-        neighbor_memory, indices = self.find_related_memories(note.content, k=5)
+        neighbor_memory, indices = self.find_related_memories(note.content, k=5, use_temporal=False)
 
         if len(indices) == 0:
             return False, note
