@@ -44,6 +44,9 @@ run_variant latest_only --tc_latest_only
 run_variant self_check --enable_evidence_self_check
 run_variant answer_norm --enable_temporal_answer_normalization
 run_variant self_check_answer_norm --enable_evidence_self_check --enable_temporal_answer_normalization
+run_variant entity_state --enable_temporal_answer_normalization --enable_entity_state_routing
+run_variant category_aware --enable_temporal_answer_normalization --enable_category_aware_routing --category3_retrieve_k 15
+run_variant state_category --enable_temporal_answer_normalization --enable_entity_state_routing --enable_category_aware_routing --category3_retrieve_k 15
 
 "$PYTHON_BIN" scripts/analyze_memory_errors.py outputs/ablation_*.json --summary --limit 5
 

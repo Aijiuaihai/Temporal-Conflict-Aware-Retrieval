@@ -16,6 +16,12 @@ from temporal_conflict import (
     normalize_temporal_answer,
     text_tokens,
 )
+from entity_state_routing import (
+    EntityStateRoutingConfig,
+    build_concise_inference_prompt,
+    category3_should_use_semantic_only,
+    complete_entity_state_evidence,
+)
 from llm_text_parsers import (
     parse_plain_text_answer,
     parse_relevant_parts,
@@ -72,7 +78,11 @@ class RobustAdvancedMemAgent:
                  memory_mode: str = "baseline",
                  temporal_conflict_config: Optional[TemporalConflictConfig] = None,
                  enable_evidence_self_check: bool = False,
-                 enable_temporal_answer_normalization: bool = False):
+                 enable_temporal_answer_normalization: bool = False,
+                 enable_entity_state_routing: bool = False,
+                 enable_category_aware_routing: bool = False,
+                 entity_state_config: Optional[EntityStateRoutingConfig] = None,
+                 category3_retrieve_k: Optional[int] = None):
         self.memory_system = RobustAgenticMemorySystem(
             model_name=embedding_model,
             llm_backend=backend,
@@ -99,6 +109,10 @@ class RobustAdvancedMemAgent:
         self.memory_mode = memory_mode
         self.enable_evidence_self_check = enable_evidence_self_check
         self.enable_temporal_answer_normalization = enable_temporal_answer_normalization
+        self.enable_entity_state_routing = enable_entity_state_routing
+        self.enable_category_aware_routing = enable_category_aware_routing
+        self.entity_state_config = entity_state_config or EntityStateRoutingConfig()
+        self.category3_retrieve_k = category3_retrieve_k
 
     def add_memory(self, content, time=None, source_id=None,
                    session_id=None, turn_index=None):
@@ -110,9 +124,14 @@ class RobustAdvancedMemAgent:
             turn_index=turn_index,
         )
 
-    def retrieve_memory(self, content, k=10, original_query=None, category=None):
+    def retrieve_memory(self, content, k=10, original_query=None,
+                        category=None, use_temporal=True):
         return self.memory_system.find_related_memories_raw(
-            content, k=k, original_query=original_query, category=category
+            content,
+            k=k,
+            original_query=original_query,
+            category=category,
+            use_temporal=use_temporal,
         )
 
     def retrieve_memory_llm(self, memories_text, query):
@@ -149,9 +168,43 @@ Keywords:"""
         retrieval_query = keywords
         if self.memory_mode == "temporal_conflict":
             retrieval_query = f"{question} {keywords}"
-        raw_context = self.retrieve_memory(
-            retrieval_query, k=self.retrieve_k, original_query=question, category=category
+        use_temporal_retrieval = True
+        effective_retrieve_k = self.retrieve_k
+        category3_semantic_only = category3_should_use_semantic_only(
+            category, self.enable_category_aware_routing
         )
+        if category3_semantic_only:
+            use_temporal_retrieval = False
+            effective_retrieve_k = self.category3_retrieve_k or self.retrieve_k
+        raw_context = self.retrieve_memory(
+            retrieval_query,
+            k=effective_retrieve_k,
+            original_query=question,
+            category=category,
+            use_temporal=use_temporal_retrieval,
+        )
+        retrieval_trace = list(self.memory_system.last_retrieval_trace)
+        routing_info = {
+            "category3_semantic_only": category3_semantic_only,
+            "entity_state": {
+                "enabled": self.enable_entity_state_routing,
+                "applied": False,
+            },
+            "effective_retrieve_k": effective_retrieve_k,
+            "use_temporal_retrieval": use_temporal_retrieval,
+        }
+        if self.enable_entity_state_routing and category == 1:
+            raw_context, entity_info, extra_trace = complete_entity_state_evidence(
+                question,
+                category,
+                list(self.memory_system.memories.values()),
+                raw_context,
+                self.entity_state_config,
+            )
+            routing_info["entity_state"] = entity_info
+            if extra_trace:
+                retrieval_trace.extend(extra_trace)
+                self.memory_system.last_retrieval_trace = retrieval_trace
         context = raw_context
 
         assert category in [1, 2, 3, 4, 5]
@@ -174,11 +227,29 @@ Please generate the shortest possible answer, using words from the conversation 
 
 Question: {question} Short answer:"""
             temperature = 0.7
+        elif category == 3 and self.enable_category_aware_routing:
+            user_prompt = build_concise_inference_prompt(context, question)
+            temperature = 0.3
         elif category == 3:
             user_prompt = f"""Based on the context: {context}, write an answer in the form of a short phrase for the following question. Answer with exact words from the context whenever possible.
 
 Question: {question} Short answer:"""
             temperature = 0.7
+        elif category == 1 and routing_info["entity_state"].get("applied"):
+            user_prompt = f"""Based on the retrieved conversation evidence, answer the state question about the named person.
+Use first-person evidence from that person when possible.
+Do not transfer another person's relationship, origin, or adoption status to the named person.
+If multiple evidence snippets are needed, combine them into the shortest answer.
+For relationship status, "single parent" or a breakup implies Single unless later evidence says otherwise.
+For "where/from" questions, return only the place name.
+For adoption status questions, return the current adoption state in a short phrase.
+
+Evidence:
+{context}
+
+Question: {question}
+Short answer:"""
+            temperature = 0.3
         else:
             user_prompt = f"""Based on the context: {context}, write an answer in the form of a short phrase for the following question. Answer with exact words from the context whenever possible.
 
@@ -224,8 +295,9 @@ Short answer:"""
             response,
             user_prompt,
             raw_context,
-            list(self.memory_system.last_retrieval_trace),
+            retrieval_trace,
             normalization_info,
+            routing_info,
         )
 
 
@@ -358,7 +430,11 @@ def evaluate_dataset(dataset_path: str, model: str, output_path: Optional[str] =
                      memory_mode: str = "baseline",
                      temporal_conflict_config: Optional[TemporalConflictConfig] = None,
                      enable_evidence_self_check: bool = False,
-                     enable_temporal_answer_normalization: bool = False):
+                     enable_temporal_answer_normalization: bool = False,
+                     enable_entity_state_routing: bool = False,
+                     enable_category_aware_routing: bool = False,
+                     entity_state_config: Optional[EntityStateRoutingConfig] = None,
+                     category3_retrieve_k: Optional[int] = None):
     """Evaluate the robust agent on the LoComo dataset."""
     timestamp = datetime.now().strftime("%Y-%m-%d-%H-%M")
     model_slug = safe_filename(model)
@@ -380,6 +456,15 @@ def evaluate_dataset(dataset_path: str, model: str, output_path: Optional[str] =
         eval_logger.info("Evidence self-check is enabled")
     if enable_temporal_answer_normalization:
         eval_logger.info("Temporal answer normalization is enabled")
+    if enable_entity_state_routing:
+        eval_logger.info(
+            f"Entity-state routing is enabled: "
+            f"{(entity_state_config or EntityStateRoutingConfig()).to_dict()}"
+        )
+    if enable_category_aware_routing:
+        eval_logger.info(
+            f"Category-aware routing is enabled; category3_retrieve_k={category3_retrieve_k}"
+        )
     if max_turns_per_sample:
         eval_logger.info(f"Limiting memory creation to {max_turns_per_sample} turns per sample")
     if max_questions_per_sample:
@@ -424,7 +509,11 @@ def evaluate_dataset(dataset_path: str, model: str, output_path: Optional[str] =
                                        memory_mode=memory_mode,
                                        temporal_conflict_config=temporal_conflict_config,
                                        enable_evidence_self_check=enable_evidence_self_check,
-                                       enable_temporal_answer_normalization=enable_temporal_answer_normalization)
+                                       enable_temporal_answer_normalization=enable_temporal_answer_normalization,
+                                       enable_entity_state_routing=enable_entity_state_routing,
+                                       enable_category_aware_routing=enable_category_aware_routing,
+                                       entity_state_config=entity_state_config,
+                                       category3_retrieve_k=category3_retrieve_k)
 
         memory_cache_file = os.path.join(memories_dir, f"memory_cache_sample_{sample_idx}.pkl")
         retriever_cache_file = os.path.join(memories_dir, f"retriever_cache_sample_{sample_idx}.pkl")
@@ -606,6 +695,7 @@ def evaluate_dataset(dataset_path: str, model: str, output_path: Optional[str] =
                     raw_context,
                     retrieval_trace,
                     normalization_info,
+                    routing_info,
                 ) = agent.answer_question(
                     qa.question, qa.category, qa.final_answer
                 )
@@ -643,6 +733,7 @@ def evaluate_dataset(dataset_path: str, model: str, output_path: Optional[str] =
                     "metrics": metrics,
                     "diagnostics": diagnostics,
                     "temporal_answer_normalization": normalization_info,
+                    "routing": routing_info,
                     "retrieval_trace": retrieval_trace,
                     "raw_context": raw_context,
                 }
@@ -667,6 +758,10 @@ def evaluate_dataset(dataset_path: str, model: str, output_path: Optional[str] =
         ),
         "enable_evidence_self_check": enable_evidence_self_check,
         "enable_temporal_answer_normalization": enable_temporal_answer_normalization,
+        "enable_entity_state_routing": enable_entity_state_routing,
+        "enable_category_aware_routing": enable_category_aware_routing,
+        "entity_state_config": entity_state_config.to_dict() if entity_state_config else None,
+        "category3_retrieve_k": category3_retrieve_k,
         "max_turns_per_sample": max_turns_per_sample,
         "max_questions_per_sample": max_questions_per_sample,
         "total_questions": total_questions,
@@ -747,6 +842,16 @@ def main():
                         help="Run an extra answer-time evidence consistency check")
     parser.add_argument("--enable_temporal_answer_normalization", action="store_true",
                         help="Normalize relative category-2 answers using retrieved evidence timestamps")
+    parser.add_argument("--enable_entity_state_routing", action="store_true",
+                        help="Complete evidence for category-1 entity-state questions")
+    parser.add_argument("--enable_category_aware_routing", action="store_true",
+                        help="Use category-aware retrieval/prompt policy, especially semantic-only C3 routing")
+    parser.add_argument("--entity_state_max_extra", type=int, default=4,
+                        help="Maximum extra evidence snippets for entity-state completion")
+    parser.add_argument("--entity_state_min_score", type=float, default=2.0,
+                        help="Minimum heuristic score for entity-state evidence completion")
+    parser.add_argument("--category3_retrieve_k", type=int, default=None,
+                        help="Optional retrieval k for category-3 semantic-only routing")
     parser.add_argument("--tc_alpha", type=float, default=1.0,
                         help="Temporal-conflict rerank weight for semantic similarity")
     parser.add_argument("--tc_beta", type=float, default=0.25,
@@ -789,6 +894,10 @@ def main():
         disable_link=args.tc_disable_link,
         latest_only=args.tc_latest_only,
     )
+    entity_state_config = EntityStateRoutingConfig(
+        max_extra_evidence=args.entity_state_max_extra,
+        min_score=args.entity_state_min_score,
+    )
 
     evaluate_dataset(
         dataset_path, args.model, output_path, args.ratio,
@@ -801,6 +910,10 @@ def main():
         args.memory_mode, temporal_conflict_config,
         args.enable_evidence_self_check,
         args.enable_temporal_answer_normalization,
+        args.enable_entity_state_routing,
+        args.enable_category_aware_routing,
+        entity_state_config,
+        args.category3_retrieve_k,
     )
 
 

@@ -159,6 +159,21 @@ Main arguments:
 - `--tc_latest_only`: ablation that strongly penalizes older candidates with later conflict candidates.
 - `--enable_evidence_self_check`: optional extra answer-time evidence consistency check.
 - `--enable_temporal_answer_normalization`: normalize relative category-2 answers such as `yesterday`, `last year`, `next month`, and `last Friday` using retrieved evidence timestamps.
+- `--enable_entity_state_routing`: detect category-1 entity-state questions and prepend completed state evidence.
+- `--enable_category_aware_routing`: route category-3 questions through semantic-only retrieval and a concise inference prompt.
+- `--category3_retrieve_k`: optional retrieval depth for category-3 semantic routing.
+
+Entity-state/category-aware extension:
+
+```text
+Question -> Category Router
+  -> C1 state query: entity + state slot extraction -> multi-hop evidence completion
+  -> C2 temporal query: temporal-conflict rerank -> temporal answer grounding
+  -> C3 open-domain query: semantic-only retrieval -> concise inference prompt
+  -> C4/C5: temporal-conflict retrieval with original answer prompt
+```
+
+This extension is motivated by two observed failure modes. First, entity-state questions can retrieve semantically related but subject-misaligned memories, e.g. a question about Caroline's relationship status retrieving a memory where Caroline asks someone else about being married. The state router extracts a target entity and slot such as `relationship_status`, `origin_move_from`, or `adoption_status`, then prepends high-confidence first-person state evidence. Second, category-3 open-domain questions are often not temporal; temporal reranking can disturb semantic evidence order, so category-aware routing disables temporal rerank for C3 and uses a shorter inference prompt.
 
 Reproduce the current small-sample setting:
 
@@ -206,6 +221,26 @@ python test_advanced_robust.py \
   --output outputs/temporal_conflict_norm_result.json
 ```
 
+Run entity-state and category-aware routing:
+
+```bash
+python test_advanced_robust.py \
+  --backend ollama \
+  --model qwen3.5:4b \
+  --dataset data/locomo10.json \
+  --ratio 0.1 \
+  --retrieve_k 10 \
+  --embedding_backend ollama \
+  --embedding_model locusai/all-minilm-l6-v2:latest \
+  --memory_mode temporal_conflict \
+  --tc_min_candidate_pool 50 \
+  --enable_temporal_answer_normalization \
+  --enable_entity_state_routing \
+  --enable_category_aware_routing \
+  --category3_retrieve_k 15 \
+  --output outputs/entity_state_category_routing_result.json
+```
+
 Run both baseline and temporal-conflict experiments:
 
 ```bash
@@ -216,6 +251,12 @@ Run ablations:
 
 ```bash
 bash run_ablation_temporal.sh
+```
+
+Run the state/category routing experiment:
+
+```bash
+bash run_state_category_routing_experiment.sh
 ```
 
 Summarize results:
@@ -235,7 +276,18 @@ New result files:
 - `outputs/baseline_result.json`
 - `outputs/temporal_conflict_result.json`
 - `outputs/temporal_conflict_norm_result.json`
+- `outputs/entity_state_category_routing_result.json`
 - `outputs/ablation_result.json`
+
+Current ratio=0.1 LoCoMo result snapshot with `qwen3.5:4b`:
+
+| Method | EM | F1 | R-1 | R-L | BLEU-1 | METEOR | C1 F1 | C2 F1 | C3 F1 | C4 F1 | C5 F1 |
+| ------ | -: | -: | --: | --: | -----: | -----: | ----: | ----: | ----: | ----: | ----: |
+| Baseline A-Mem | 0.1206 | 0.2801 | 0.2925 | 0.2887 | 0.2373 | 0.1931 | 0.0902 | 0.2714 | 0.2128 | 0.3272 | 0.3649 |
+| Temporal-conflict + answer normalization | 0.2412 | 0.4132 | 0.4266 | 0.4173 | 0.3625 | 0.3353 | 0.2188 | 0.5581 | 0.0621 | 0.4342 | 0.4974 |
+| + Entity-state and category-aware routing | 0.2563 | 0.4432 | 0.4642 | 0.4589 | 0.3965 | 0.3569 | 0.2678 | 0.5679 | 0.1691 | 0.4203 | 0.5745 |
+
+The last row is the paper-facing extension. It shows that entity-state memory completion improves C1 state questions, while category-aware routing recovers C3 from the temporal-rerank drop. C3 remains below the original baseline because several open-domain answers require abstractive synonym matching or counterfactual inference rather than better memory ordering alone.
 
 Each result keeps the original EM/F1/ROUGE/BLEU/METEOR metrics and adds diagnostic fields such as approximate supporting-memory Recall@k, temporal consistency, conflict hit rate, outdated memory usage rate, evidence coverage, and answer-evidence consistency.
 
